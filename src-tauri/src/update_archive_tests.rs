@@ -28,6 +28,10 @@
 //! reads them from there instead. Each test prints one line saying which feed it verified
 //! and where from ("live" or the fixtures folder), or that it skipped the feed and why;
 //! switch-secret.sh (HQ) reads those lines, so a skip can never pass for a check.
+//!
+//! The last two tests need no network and always run: they check that the launch check asks
+//! the feeds in tauri.conf.json's order, and that a first feed answering a page or nothing at
+//! all does not keep the second from being asked (feeds served on 127.0.0.1).
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -52,12 +56,15 @@ fn app() -> tauri::App<MockRuntime> {
         .expect("the app builds on the mock runtime")
 }
 
-/// The update endpoint the shipped app asks, from tauri.conf.json.
-fn endpoint(app: &tauri::App<MockRuntime>) -> String {
-    app.config().plugins.0["updater"]["endpoints"][0]
-        .as_str()
-        .expect("tauri.conf.json names an update endpoint")
-        .to_string()
+/// The update endpoints the shipped app asks, in order, from tauri.conf.json:
+/// our own site first, the GitHub release second. Both serve the same feed.
+fn endpoints(app: &tauri::App<MockRuntime>) -> Vec<String> {
+    app.config().plugins.0["updater"]["endpoints"]
+        .as_array()
+        .expect("tauri.conf.json names its update endpoints")
+        .iter()
+        .map(|e| e.as_str().expect("an endpoint is a string").to_string())
+        .collect()
 }
 
 /// Where the feeds and archives come from: "live" (GitHub) or the fixtures folder.
@@ -196,11 +203,14 @@ fn the_old_feed_offers_an_update_old_installs_accept() {
 fn the_new_feed_offers_an_update_signed_with_the_key_its_readers_trust() {
     tauri::async_runtime::block_on(async {
         let app = app();
-        assert!(
-            endpoint(&app).ends_with("/latest/download/latest-v2.json"),
-            "from v0.266.47 on the app reads latest-v2.json, not {}",
-            endpoint(&app)
-        );
+        let endpoints = endpoints(&app);
+        assert!(!endpoints.is_empty(), "the app asks at least one endpoint");
+        for endpoint in &endpoints {
+            assert!(
+                endpoint.ends_with("/latest-v2.json"),
+                "from v0.266.47 on the app reads latest-v2.json, not {endpoint}"
+            );
+        }
         let newest = offered(&feed(OLD_FEED).await);
         if newest < BRIDGE {
             println!(
@@ -210,20 +220,121 @@ fn the_new_feed_offers_an_update_signed_with_the_key_its_readers_trust() {
             );
             return;
         }
-        let manifest = feed(&endpoint(&app)).await;
-        let bridge = offered(&manifest) == BRIDGE;
-        let pubkey = bridge.then_some(OLD_PUBKEY);
-        check_update(&app, &manifest, pubkey).await;
-        println!(
-            "update_archive: verified latest-v2.json ({}): offers {}, signed with {}, \
-             unpacks to the installer we signed",
-            source(),
-            manifest["version"].as_str().unwrap_or_default(),
-            if bridge {
-                "the old key"
-            } else {
-                "the key in tauri.conf.json"
+        // Every endpoint, each through the whole update: its own feed, the
+        // archive at the address that feed gives, the signature, the unpack.
+        for endpoint in &endpoints {
+            let manifest = feed(endpoint).await;
+            let bridge = offered(&manifest) == BRIDGE;
+            let pubkey = bridge.then_some(OLD_PUBKEY);
+            check_update(&app, &manifest, pubkey).await;
+            println!(
+                "update_archive: verified latest-v2.json ({}, {endpoint}): offers {}, signed with {}, \
+                 unpacks to the installer we signed",
+                source(),
+                manifest["version"].as_str().unwrap_or_default(),
+                if bridge {
+                    "the old key"
+                } else {
+                    "the key in tauri.conf.json"
+                }
+            );
+        }
+    });
+}
+
+/// A small HTTP server on this machine that answers every request with `response`, or takes
+/// every request and never answers when `response` is None. Returns its feed address.
+fn local_feed(response: Option<String>) -> url::Url {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free local port");
+    let address = listener.local_addr().expect("the local address");
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            match &response {
+                Some(answer) => {
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+                None => held.push(stream),
             }
+        }
+    });
+    format!("http://{address}/latest-v2.json")
+        .parse()
+        .expect("a feed address")
+}
+
+fn answer_200(content_type: &str, body: &str) -> Option<String> {
+    Some(format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
+/// A readable feed that offers nothing newer than the running build.
+fn feed_with_nothing_newer() -> Option<String> {
+    answer_200(
+        "application/json",
+        r#"{"version":"0.0.1","notes":"","pub_date":"2026-12-21T00:00:00Z","platforms":{"linux-x86_64":{"signature":"x","url":"https://hardwavestudios.com/x"},"windows-x86_64":{"signature":"x","url":"https://hardwavestudios.com/x"}}}"#,
+    )
+}
+
+fn outcome(found: &Result<Option<Update>, String>) -> String {
+    match found {
+        Ok(Some(update)) => format!("offers v{}", update.version),
+        Ok(None) => "nothing newer".to_string(),
+        Err(e) => format!("failed: {e}"),
+    }
+}
+
+/// Our own site answering with a page instead of the feed, or not answering at all, must not
+/// keep the GitHub feed from being asked. The updater plugin on its own stops at a 200 whose
+/// body is not JSON, and a feed that never answers would hold the whole launch check.
+#[test]
+fn a_first_feed_that_answers_a_page_or_nothing_does_not_stop_the_second() {
+    use crate::frontend_updater::check_update_feeds;
+    tauri::async_runtime::block_on(async {
+        let app = app();
+        let page = local_feed(answer_200("text/html", "<html>down for maintenance</html>"));
+        let silent = local_feed(None);
+        let readable = local_feed(feed_with_nothing_newer());
+        let per_feed = std::time::Duration::from_millis(800);
+
+        let found =
+            check_update_feeds(app.handle(), vec![page.clone(), readable.clone()], per_feed).await;
+        assert!(matches!(found, Ok(None)), "page first: {}", outcome(&found));
+
+        let found = check_update_feeds(app.handle(), vec![silent, readable], per_feed).await;
+        assert!(
+            matches!(found, Ok(None)),
+            "no answer first: {}",
+            outcome(&found)
+        );
+
+        let found = check_update_feeds(app.handle(), vec![page], per_feed).await;
+        assert!(
+            found.is_err(),
+            "a page and no other feed: {}",
+            outcome(&found)
         );
     });
+}
+
+/// The launch check asks the feeds tauri.conf.json names, in that order: our own site first.
+#[test]
+fn the_launch_check_asks_the_configured_feeds_in_order() {
+    let app = app();
+    let asked: Vec<String> = crate::frontend_updater::update_feeds(app.handle())
+        .iter()
+        .map(|feed| feed.to_string())
+        .collect();
+    assert_eq!(asked, endpoints(&app));
+    assert!(
+        asked[0].starts_with("https://hardwavestudios.com/"),
+        "our own site is asked first: {asked:?}"
+    );
 }

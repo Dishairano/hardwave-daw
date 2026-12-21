@@ -560,6 +560,79 @@ fn installer_reason_summary(r: &InstallerReason) -> String {
     }
 }
 
+/// Time one update feed gets to answer the launch check. The feeds are
+/// asked one at a time, so a feed that never answers costs this much before
+/// the next one is asked: with two feeds the splash waits at most 16 s, about
+/// the 15 s the single GitHub feed had.
+const UPDATE_FEED_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The update feeds in tauri.conf.json, in the order they are asked: our
+/// own site first, the GitHub release second.
+pub(crate) fn update_feeds<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<url::Url> {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|updater| updater.get("endpoints"))
+        .and_then(|endpoints| endpoints.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|endpoint| endpoint.as_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Asks the update feeds one at a time, in order, and returns what the first
+/// feed with a readable answer says.
+///
+/// The updater plugin asks its endpoints in order too, but it moves on only
+/// when one cannot be reached or answers an error status. A feed that answers
+/// 200 with a body that is not JSON (a maintenance or proxy page) ends the
+/// whole check with an error, and a feed that never answers holds it until
+/// the launch gives up: either way the next feed is never asked. Here every
+/// feed gets an updater of its own and `per_feed` to answer, so the GitHub
+/// feed stays the second address whatever our own site does. The installer
+/// is still accepted only when the key built into the app signed it.
+pub(crate) async fn check_update_feeds<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    feeds: Vec<url::Url>,
+    per_feed: Duration,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let mut failures = Vec::new();
+    for feed in feeds {
+        let host = feed.host_str().unwrap_or("unknown host").to_string();
+        let failure = match app
+            .updater_builder()
+            .endpoints(vec![feed])
+            .and_then(|builder| builder.build())
+        {
+            Err(e) => format!("{host}: {e}"),
+            Ok(updater) => match tokio::time::timeout(per_feed, updater.check()).await {
+                Ok(Ok(found)) => {
+                    match &found {
+                        Some(update) => {
+                            log::info!("update feed {host}: v{} is available", update.version)
+                        }
+                        None => log::info!("update feed {host}: this is the newest version"),
+                    }
+                    return Ok(found);
+                }
+                Ok(Err(e)) => format!("{host}: {e}"),
+                Err(_) => format!("{host}: no answer within {} s", per_feed.as_secs()),
+            },
+        };
+        log::warn!("update feed {failure}");
+        failures.push(failure);
+    }
+    if failures.is_empty() {
+        failures.push("no update feed is configured".to_string());
+    }
+    Err(failures.join("; "))
+}
+
 /// Tauri command bridge — called by the splash screen JS at app launch.
 /// Drives the built-in Tauri updater (download the signed installer,
 /// install it, relaunch) while emitting the same `UpdateStatus` events the
@@ -574,44 +647,23 @@ fn installer_reason_summary(r: &InstallerReason) -> String {
 pub async fn frontend_update_check_and_apply(app: AppHandle) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
-    use tauri_plugin_updater::UpdaterExt;
 
     emit(&app, UpdateStatus::Checking);
 
-    let updater = match app.updater() {
-        Ok(u) => u,
+    // Each feed is bounded on its own, so a dead endpoint never stalls the
+    // splash and never keeps the next feed from being asked.
+    let feeds = update_feeds(&app);
+    let update = match check_update_feeds(&app, feeds, UPDATE_FEED_TIMEOUT).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            emit(&app, UpdateStatus::UpToDate);
+            return Ok(());
+        }
         Err(e) => {
             emit(
                 &app,
                 UpdateStatus::Skipped {
-                    reason: format!("updater unavailable: {e}"),
-                },
-            );
-            return Ok(());
-        }
-    };
-
-    // Bound the network check so a dead endpoint never stalls the splash.
-    let update = match tokio::time::timeout(Duration::from_secs(15), updater.check()).await {
-        Ok(Ok(Some(u))) => u,
-        Ok(Ok(None)) => {
-            emit(&app, UpdateStatus::UpToDate);
-            return Ok(());
-        }
-        Ok(Err(e)) => {
-            emit(
-                &app,
-                UpdateStatus::Skipped {
                     reason: format!("update check failed: {e}"),
-                },
-            );
-            return Ok(());
-        }
-        Err(_) => {
-            emit(
-                &app,
-                UpdateStatus::Skipped {
-                    reason: "update check timed out".to_string(),
                 },
             );
             return Ok(());
